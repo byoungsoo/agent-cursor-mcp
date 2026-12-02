@@ -1,0 +1,10 @@
+{
+  "manifest_version": 3,
+  "name": "Agent Cursor",
+  "version": "0.2.0",
+  "description": "Lets local AI agents drive this Chrome with their own visible cursor, one tab group per agent.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAn+CeIIbeeYk7r/b36Ighy3DUjkWuWuQnWvg6QlJjeitt5vQrWlGU31aqKGKPnDD5KwXiZhjCfU2OsVIyIUj1U4VjJTX6Dh+2pW2ASGmQx7gGKu9Gi2HTZoXhEvK1x6xU/HYaBKIq4Lm910Vd0zis1nY89NocBlfF5fpVNa2m7WCmeN0CtQ/gR7W2SJfMNjiyNsnViyYyuSx+NO9ZsXNbOin7SwG6dZmTOKbm1ZLHi5eExtkXpL3MKS+6pn6IT889+cn04I7cavhOMj8RU4ygqUSbYKXGbMD8FBo0QMTqeDiWC3KuX+wssyhzl5mOevJg4M7CusCnH96z3jdcz2qXlQIDAQAB",
+  "permissions": ["debugger", "tabs", "tabGroups", "nativeMessaging", "alarms", "storage"],
+  "background": { "service_worker": "background.js", "type": "module" },
+  "action": { "default_title": "Agent Cursor", "default_popup": "popup.html" }
+}

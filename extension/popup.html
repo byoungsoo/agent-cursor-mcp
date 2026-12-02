@@ -1,0 +1,16 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>
+  body { font: 13px -apple-system, BlinkMacSystemFont, sans-serif; width: 260px; margin: 12px; }
+  h1 { font-size: 14px; margin: 0 0 8px; }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; }
+  .err { color: #b3261e; margin-top: 6px; word-break: break-word; }
+  ul { padding-left: 16px; margin: 6px 0; }
+  button { margin-top: 8px; }
+</style>
+<h1>Agent Cursor</h1>
+<div id="status">…</div>
+<div id="error" class="err"></div>
+<ul id="sessions"></ul>
+<button id="reconnect">Reconnect</button>
+<script src="popup.js"></script>

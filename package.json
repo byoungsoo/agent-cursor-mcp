@@ -1,0 +1,20 @@
+{
+  "name": "agent-cursor-mcp",
+  "version": "0.2.0",
+  "description": "MCP server that drives your own Chrome with a separate, visible agent cursor and a tab group per agent",
+  "type": "module",
+  "license": "MIT",
+  "bin": {
+    "agent-cursor-mcp": "src/mcp-server.js"
+  },
+  "scripts": {
+    "install-host": "node scripts/install.js",
+    "uninstall-host": "node scripts/install.js --uninstall",
+    "test": "node scripts/selftest.js",
+    "e2e": "node scripts/e2e.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "zod": "^4.6.7"
+  }
+}
