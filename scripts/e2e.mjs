@@ -39,7 +39,8 @@ const PAGE = `<!doctype html><title>Kitchen Sink</title>
 <label>City <input id="city" placeholder="Where?"></label>
 <label><input type="checkbox" id="tos"> Accept terms</label>
 <button data-testid="save" onclick="document.getElementById('r').textContent='saved '+document.getElementById('city').value+' '+document.getElementById('tos').checked">Save</button>
-<p id="r">-</p><p>viewport <span id="vw"></span></p><script>setInterval(()=>vw.textContent=innerWidth,200)</script>`;
+<p id="r">-</p><p>viewport <span id="vw"></span></p><script>setInterval(()=>vw.textContent=innerWidth,200)</script>
+<a href="/done" target="_blank">Open receipt</a>`;
 const SLOW = `<!doctype html><title>Slow</title><button onclick="fetch('/api/slow').then(r=>r.json()).then(j=>{document.getElementById('o').textContent='loaded '+j.n})">Load data</button><p id="o">empty</p>`;
 const srv = http.createServer((q, r) => {
   if (q.url === '/api/slow') { setTimeout(() => { r.setHeader('content-type', 'application/json'); r.end('{"n":42}'); }, 1200); return; }
@@ -107,6 +108,13 @@ await call('browser_drag', { startRef: refOf(f, /\[(e\d+)\]/), endRef: refOf(g, 
 await call('browser_evaluate', { function: 'document.getElementById("r").textContent' }, 'drop:dragged!');
 await call('browser_drop', { ref: refOf(g, /\[(e\d+)\]/), paths: [upFile] });
 await call('browser_evaluate', { function: 'document.getElementById("r").textContent' }, 'drop:upload.txt');
+// target=_blank link: the new tab joins the agent's group and becomes current
+const rl = await call('browser_find', { query: 'Open receipt' });
+await call('browser_click', { ref: refOf(rl, /\[(e\d+)\] link/) }, (t) => t.includes('opened a new tab [1]') && t.includes('URL: ' + base + '/done'));
+await call('browser_evaluate', { function: 'document.getElementById("msg").textContent' }, 'order placed');
+await call('browser_tabs', { action: 'list' }, (t) => t.includes('[1]') && t.includes('/done'));
+await call('browser_tabs', { action: 'close', index: 1 });
+await call('browser_tabs', { action: 'select', index: 0 }, 'Kitchen Sink');
 // resize
 await call('browser_resize', { width: 800, height: 600 });
 await call('browser_evaluate', { function: 'innerWidth' }, '800');

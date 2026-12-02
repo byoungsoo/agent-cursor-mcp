@@ -366,7 +366,8 @@ tool('browser_snapshot', 'Page snapshot',
   },
   async (a) => text(formatSnapshot(await call('snapshot', a))), RO);
 
-tool('browser_click', 'Click', 'Move the agent cursor to an element and click it.',
+tool('browser_click', 'Click',
+  'Move the agent cursor to an element and click it. If the click opens a new tab (target=_blank, window.open), the agent switches to that tab.',
   { ref, doubleClick: z.boolean().optional(), button: z.enum(['left', 'right', 'middle']).optional() },
   async (a) => actionResult(await call('click', a)));
 
