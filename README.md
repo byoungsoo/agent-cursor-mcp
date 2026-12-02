@@ -8,19 +8,35 @@ AI 에이전트가 **내가 평소 쓰는 Chrome**(로그인 세션 그대로)�
 ## 구조
 
 ```
-MCP 클라이언트 ──stdio──▶ src/mcp-server.js ──unix socket──▶ src/hub.js ──Native Messaging──▶ Chrome 확장
- (에이전트마다 1개)                                 (~/.agent-cursor/hub.sock, 0600)   (Chrome이 직접 실행)
+MCP 클라이언트 ──stdio──▶ src/mcp-server.js ──unix socket / named pipe──▶ src/hub.js ──Native Messaging──▶ Chrome 확장
+ (에이전트마다 1개)                                                          (Chrome이 직접 실행)
 ```
 
-- 네트워크 포트를 **하나도 열지 않는다.** hub는 Chrome이 Native Messaging으로 띄우며, 매니페스트의 `allowed_origins`에 적힌 확장 ID만 연결할 수 있다. MCP 서버와 hub 사이는 권한 0700 디렉토리 안의 Unix socket이라 현재 OS 사용자만 접근 가능하다.
+- 네트워크 포트를 **하나도 열지 않는다.** hub는 Chrome이 Native Messaging으로 띄우며, 매니페스트의 `allowed_origins`에 적힌 확장 ID만 연결할 수 있다.
+- MCP 서버 ↔ hub 구간은 OS별로 다르다.
+
+  | | macOS / Linux | Windows |
+  |---|---|---|
+  | 통신 | Unix socket `~/.agent-cursor/hub.sock` (디렉토리 0700, 소켓 0600) | Named pipe `\\.\pipe\agent-cursor-<사용자별 해시>` |
+  | 상태·playbook 위치 | `~/.agent-cursor/` | `%LOCALAPPDATA%\agent-cursor\` |
+  | 호스트 등록 | 브라우저 설정 폴더의 `NativeMessagingHosts/*.json` | 레지스트리 `HKCU\Software\<브라우저>\NativeMessagingHosts\com.agentcursor.hub` |
+  | hub 실행기 | `bin/hub-launcher` (sh) | `bin\hub-launcher.bat` |
+
+  Windows named pipe는 Node가 기본 보안 설정으로 만들기 때문에 macOS/Linux의 0600 소켓만큼 엄격하지 않다 (같은 PC의 다른 사용자 계정이 파이프를 열어볼 수 있음). 개인 PC 단독 사용을 전제로 한다.
 - 확장 ID는 `manifest.json`의 `key`로 고정되어 있다 (`hllljgpljjmhkchbakdgfhkccokbcglh`).
 
-## 설치 (macOS / Linux)
+## 설치 (macOS / Linux / Windows 공통)
+
+요구사항: Node.js 20 이상, Google Chrome (또는 Edge·Brave·Chromium), Git.
 
 ```bash
+git clone https://gitlab.bys.digital/bys/agent-cursor-mcp.git
+cd agent-cursor-mcp
 npm install
 npm run install-host      # Native Messaging 호스트 등록 + 다음 단계 안내 출력
 ```
+
+Windows에서는 PowerShell이나 cmd에서 같은 명령을 실행하면 된다 (관리자 권한 불필요, HKCU에만 기록). Chrome·Edge·Brave·Chromium 키를 모두 등록한다.
 
 1. `chrome://extensions` → 개발자 모드 ON → **압축해제된 확장 프로그램 로드** → `extension/` 폴더
 2. 확장 아이콘 팝업에서 **Hub connected** 확인
@@ -30,8 +46,17 @@ npm run install-host      # Native Messaging 호스트 등록 + 다음 단계 �
    ```
    탭 그룹·커서 라벨은 MCP 클라이언트 이름(`claude-code` 등)을 쓴다. 바꾸려면 `AGENT_CURSOR_AGENT_NAME` 환경변수.
 
-제거: `npm run uninstall-host` 후 확장 삭제.
-Windows: 호스트 매니페스트를 레지스트리 `HKCU\Software\Google\Chrome\NativeMessagingHosts\com.agentcursor.hub` 에 등록해야 한다 (스크립트 미지원).
+제거: `npm run uninstall-host` 후 확장 삭제 (Windows는 레지스트리 키도 삭제).
+
+저장소 폴더를 옮기면 `npm run install-host`를 다시 실행한다 (실행기 경로가 등록되어 있음).
+
+### 사용해 보기
+
+Claude Code를 새로 시작한 뒤 이렇게 요청하면 된다.
+
+- "agent-cursor로 https://example.com 열고 첫 번째 링크 눌러줘" → `Agent · claude-code` 탭 그룹이 생기고 에이전트 커서가 움직인다.
+- "내가 보여줄게, 주문하는 과정 기억해" → Teach mode 녹화 툴바가 뜬다. 작업 후 ■ Stop.
+- 연결이 안 되면 확장 팝업의 상태와 `~/.agent-cursor/hub.log` (Windows: `%LOCALAPPDATA%\agent-cursor\hub.log`)를 확인한다.
 
 ## 도구 (26개)
 
@@ -89,6 +114,7 @@ async (page, params) => {
 - 동작 시 해당 에이전트 탭을 활성 탭으로 전환한다. Chrome은 최소화된 창을 멈추므로 창이 화면에 보여야 한다.
 - `chrome://`, 웹 스토어 페이지는 조작할 수 없다. 교차 출처 iframe 내부 요소는 스냅샷에 나오지 않는다.
 - 여러 Chrome 프로필을 동시에 띄우면 먼저 연결한 프로필만 hub를 쓴다.
+- `browser_press_key`의 `ControlOrMeta+a`는 macOS에서 Cmd, Windows/Linux에서 Ctrl로 동작한다.
 
 ## 테스트
 
@@ -96,7 +122,7 @@ async (page, params) => {
 npm test   # Chrome 없이 hub/MCP 프로토콜 검증 (가짜 확장)
 ```
 
-실제 브라우저 E2E (Playwright Chromium에 확장을 로드해 26개 도구와 teach 녹화→build→replay 검증, 전부 임시 디렉토리에서 실행):
+실제 브라우저 E2E (Playwright Chromium에 확장을 로드해 26개 도구와 teach 녹화→build→replay 검증, 전부 임시 디렉토리에서 실행, macOS/Linux 전용):
 
 ```bash
 npm install --no-save playwright && npx playwright install chromium

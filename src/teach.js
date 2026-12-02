@@ -184,7 +184,7 @@ TODO(agent): what proves success (the ✓ Check steps above), and what failure l
 
 ## Replay
 
-\`browser_run_code_unsafe\` with \`{ "path": "${path.join(dir, 'replay.js')}", "params": { ... } }\`.
+\`browser_run_code_unsafe\` with \`{ "path": ${js(path.join(dir, 'replay.js'))}, "params": { ... } }\`.
 `;
 
   fs.writeFileSync(path.join(dir, 'replay.js'), replay);

@@ -430,7 +430,9 @@ const KEYS = {
   ArrowLeft: [37, 'ArrowLeft'], ArrowRight: [39, 'ArrowRight'], Home: [36, 'Home'], End: [35, 'End'],
   PageUp: [33, 'PageUp'], PageDown: [34, 'PageDown'], Space: [32, 'Space', ' '],
 };
-const MODS = { Alt: 1, Control: 2, Ctrl: 2, Meta: 4, Cmd: 4, Command: 4, Shift: 8, ControlOrMeta: 4 };
+const MODS = { Alt: 1, Control: 2, Ctrl: 2, Meta: 4, Cmd: 4, Command: 4, Win: 4, Shift: 8, ControlOrMeta: 4 };
+// ControlOrMeta = Cmd on macOS, Ctrl elsewhere (same as Playwright).
+chrome.runtime.getPlatformInfo((p) => { if (p.os !== 'mac') MODS.ControlOrMeta = 2; });
 
 async function pressKey(tabId, combo) {
   const parts = combo.split('+');

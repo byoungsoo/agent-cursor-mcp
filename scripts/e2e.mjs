@@ -8,6 +8,10 @@ import { createRequire } from 'node:module';
 // Usage: npm run e2e   (needs: npm install --no-save playwright && npx playwright install chromium)
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
+if (process.platform === 'win32') {
+  console.error('e2e.mjs registers the test host via a user-data-dir manifest, which Chrome only honours on macOS/Linux. Use npm test on Windows.');
+  process.exit(0);
+}
 const PROJ = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const OUT = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-cursor-e2e-'));
 const req = createRequire(import.meta.url);

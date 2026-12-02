@@ -8,7 +8,7 @@ import path from 'node:path';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
-import { SOCKET_PATH, lineReader, writeLine } from './protocol.js';
+import { IS_WINDOWS, SOCKET_PATH, lineReader, writeLine } from './protocol.js';
 import { runUserCode } from './page-facade.js';
 import { buildPlaybook, listPlaybooks, PLAYBOOK_DIR } from './teach.js';
 
@@ -47,7 +47,7 @@ function agentName() {
 
 function connectOnce() {
   return new Promise((resolve, reject) => {
-    if (!fs.existsSync(SOCKET_PATH)) return reject(new Error('hub socket not found'));
+    if (!IS_WINDOWS && !fs.existsSync(SOCKET_PATH)) return reject(new Error('hub socket not found'));
     const s = net.createConnection(SOCKET_PATH);
     let welcomed = false;
     s.once('error', (e) => { if (!welcomed) reject(e); });
@@ -146,7 +146,7 @@ const actionResult = (r) => text(`${r.message || 'OK'}\nPage: ${r.title || ''}\n
 
 function absFiles(paths) {
   return paths.map((p) => {
-    const abs = path.resolve(p.replace(/^~(?=$|\/)/, os.homedir()));
+    const abs = path.resolve(p.replace(/^~(?=$|[\\/])/, os.homedir()));
     if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) throw new Error(`File not found: ${abs}`);
     return abs;
   });
@@ -313,7 +313,7 @@ tool('browser_run_code_unsafe', 'Run Playwright code (unsafe)',
   },
   async (a) => {
     let code = a.code;
-    if (a.path) code = fs.readFileSync(path.resolve(a.path.replace(/^~(?=$|\/)/, os.homedir())), 'utf8');
+    if (a.path) code = fs.readFileSync(path.resolve(a.path.replace(/^~(?=$|[\\/])/, os.homedir())), 'utf8');
     if (!code) throw new Error('Give code or path');
     try {
       const { result, logs } = await runUserCode(code, call, a.params, (a.timeout ?? 300) * 1000);
@@ -338,7 +338,7 @@ tool('browser_take_screenshot', 'Take a screenshot',
     const r = await call('screenshot', { fullPage: a.fullPage, ref: a.ref, format: a.type || 'png' });
     const content = [{ type: 'image', data: r.data, mimeType: r.mimeType }];
     if (a.filename) {
-      const f = path.resolve(a.filename.replace(/^~(?=$|\/)/, os.homedir()));
+      const f = path.resolve(a.filename.replace(/^~(?=$|[\\/])/, os.homedir()));
       fs.writeFileSync(f, Buffer.from(r.data, 'base64'));
       content.push({ type: 'text', text: `Saved ${f}` });
     }

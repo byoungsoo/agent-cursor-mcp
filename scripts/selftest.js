@@ -9,7 +9,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { nativeReader, nativeWrite } from '../src/protocol.js';
+import { IS_WINDOWS, SOCKET_PATH, nativeReader, nativeWrite } from '../src/protocol.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-cursor-test-'));
@@ -36,9 +36,13 @@ const ready = new Promise((resolve) => {
 await ready;
 assert(true, 'hub started and announced hub-ready');
 
-const mode = (p) => (fs.statSync(p).mode & 0o777).toString(8);
-assert(mode(home) === '700', `state dir is 0700 (${mode(home)})`);
-assert(mode(path.join(home, 'hub.sock')) === '600', 'socket is 0600');
+if (!IS_WINDOWS) {
+  const mode = (p) => (fs.statSync(p).mode & 0o777).toString(8);
+  assert(mode(home) === '700', `state dir is 0700 (${mode(home)})`);
+  assert(mode(path.join(home, 'hub.sock')) === '600', 'socket is 0600');
+} else {
+  console.log('ok  ', `named pipe ${SOCKET_PATH}`);
+}
 
 async function client(name) {
   const c = new Client({ name, version: '1.0.0' });
@@ -72,6 +76,6 @@ assert(seen.some((m) => m.type === 'session-close' && m.session === bSession), '
 await a.close();
 hub.stdin.end(); // Chrome closing the port
 await new Promise((r) => hub.on('exit', r));
-assert(!fs.existsSync(path.join(home, 'hub.sock')), 'hub removes its socket on exit');
+if (!IS_WINDOWS) assert(!fs.existsSync(path.join(home, 'hub.sock')), 'hub removes its socket on exit');
 fs.rmSync(home, { recursive: true, force: true });
 console.log('\nall protocol tests passed');

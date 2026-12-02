@@ -5,12 +5,12 @@
 import fs from 'node:fs';
 import net from 'node:net';
 import {
-  STATE_DIR, SOCKET_PATH, LOG_PATH,
+  IS_WINDOWS, STATE_DIR, SOCKET_PATH, LOG_PATH,
   lineReader, writeLine, nativeReader, nativeWrite,
 } from './protocol.js';
 
 fs.mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
-fs.chmodSync(STATE_DIR, 0o700);
+if (!IS_WINDOWS) fs.chmodSync(STATE_DIR, 0o700);
 
 const logStream = fs.createWriteStream(LOG_PATH, { flags: 'a', mode: 0o600 });
 const log = (...a) => logStream.write(`${new Date().toISOString()} [hub ${process.pid}] ${a.join(' ')}\n`);
@@ -24,7 +24,7 @@ function shutdown(reason) {
   log('shutdown:', reason);
   for (const sock of sessions.values()) sock.destroy();
   try { server.close(); } catch {}
-  try { if (ownSocket) fs.unlinkSync(SOCKET_PATH); } catch {}
+  try { if (ownSocket && !IS_WINDOWS) fs.unlinkSync(SOCKET_PATH); } catch {}
   setTimeout(() => process.exit(0), 50);
 }
 
@@ -67,7 +67,7 @@ const server = net.createServer((sock) => {
 function listen() {
   server.listen(SOCKET_PATH, () => {
     ownSocket = true;
-    fs.chmodSync(SOCKET_PATH, 0o600);
+    if (!IS_WINDOWS) fs.chmodSync(SOCKET_PATH, 0o600);
     log('listening on', SOCKET_PATH);
     toExtension({ type: 'hub-ready', pid: process.pid });
   });
@@ -84,8 +84,9 @@ server.on('error', (err) => {
     shutdown('socket in use by another hub');
   });
   probe.on('error', () => {
-    try { fs.unlinkSync(SOCKET_PATH); } catch {}
-    listen();
+    // Unix: a stale socket file from a crashed hub. (Windows pipes vanish with their owner.)
+    if (!IS_WINDOWS) { try { fs.unlinkSync(SOCKET_PATH); } catch {} }
+    setTimeout(listen, IS_WINDOWS ? 300 : 0);
   });
 });
 
