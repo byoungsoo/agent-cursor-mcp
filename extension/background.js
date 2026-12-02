@@ -67,6 +67,7 @@ async function onHubMessage(msg) {
     sessions.set(msg.session, {
       id: msg.session, agent: msg.agent, color, groupId: null,
       tabs: new Set(), current: null, cursor: new Map(), teach: null,
+      openedSeq: 0, lastOpened: null,
     });
     return;
   }
@@ -121,6 +122,57 @@ chrome.tabs.onRemoved.addListener((tabId) => {
     if (s.teach?.tabId === tabId && s.teach.recording) finishTeach(s, 'tab closed');
   }
 });
+
+// Tabs the page opens itself (target=_blank links, window.open) belong to the agent that owns
+// the opener tab: track them and keep them inside the agent's tab group.
+chrome.tabs.onCreated.addListener((tab) => {
+  if (tab.openerTabId == null) return;
+  for (const s of sessions.values()) {
+    if (s.tabs.has(tab.openerTabId)) { adoptTab(s, tab).catch(() => {}); return; }
+  }
+});
+
+async function adoptTab(s, tab) {
+  if (s.tabs.has(tab.id)) return;
+  s.tabs.add(tab.id);
+  s.lastOpened = { tabId: tab.id, openerTabId: tab.openerTabId, seq: ++s.openedSeq };
+  const group = await groupAlive(s.groupId);
+  // Only normal-window tabs can be grouped; popup windows from window.open(features) stay tracked.
+  if (group && tab.groupId !== group.id && tab.windowId === group.windowId) {
+    await chrome.tabs.group({ tabIds: [tab.id], groupId: group.id }).catch(() => {});
+  }
+}
+
+// If `fromTabId` opened a new tab since `sinceSeq`, make it the agent's current tab and wait for it
+// to load. Returns the new tab id, or null.
+async function followOpenedTab(s, fromTabId, sinceSeq) {
+  const o = s.lastOpened;
+  if (!o || o.seq <= sinceSeq || o.openerTabId !== fromTabId) return null;
+  const tab = await chrome.tabs.get(o.tabId).catch(() => null);
+  if (!tab) return null;
+  s.current = tab.id;
+  if (!tab.active) await chrome.tabs.update(tab.id, { active: true }).catch(() => {});
+  await settle(tab.id);
+  return tab.id;
+}
+
+async function agentTabIndex(s, tabId) {
+  const tabs = [];
+  for (const id of s.tabs) {
+    const t = await chrome.tabs.get(id).catch(() => null);
+    if (t) tabs.push(t);
+  }
+  tabs.sort((a, b) => a.index - b.index);
+  return tabs.findIndex((t) => t.id === tabId);
+}
+
+// Result of an action that may have opened a new tab: report on (and switch to) the new tab.
+async function actionResult(s, tabId, sinceSeq, message) {
+  const opened = await followOpenedTab(s, tabId, sinceSeq);
+  if (opened == null) return pageInfo(tabId, message);
+  const i = await agentTabIndex(s, opened);
+  return pageInfo(opened, `${message}\nThis opened a new tab [${i}]; the agent now works in it (browser_tabs select to go back).`);
+}
 
 async function groupAlive(groupId) {
   if (groupId == null) return null;
@@ -599,9 +651,10 @@ const HANDLERS = {
     return act(tabId, async () => {
       await focusTab(tabId);
       const { x, y } = await locate(tabId, ref);
+      const seq = s.openedSeq;
       await mouseClick(s, tabId, x, y, { button: button || 'left', clickCount: doubleClick ? 2 : 1 });
       await settle(tabId);
-      return pageInfo(tabId, `Clicked ${ref}`);
+      return actionResult(s, tabId, seq, `Clicked ${ref}`);
     });
   },
 
@@ -696,9 +749,10 @@ const HANDLERS = {
     const tabId = await currentTab(s);
     return act(tabId, async () => {
       await focusTab(tabId);
+      const seq = s.openedSeq;
       await pressKey(tabId, key);
       await settle(tabId);
-      return pageInfo(tabId, `Pressed ${key}`);
+      return actionResult(s, tabId, seq, `Pressed ${key}`);
     });
   },
 
