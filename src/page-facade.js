@@ -145,6 +145,8 @@ export function createPage(call) {
       return buf;
     },
     snapshot: (o = {}) => call('snapshot', o),
+    // Not Playwright: hand control to the user and wait for Done (see browser_ask_user).
+    askUser: (message, o = {}) => call('ask_user', { message, timeout: o.timeout ?? 300, reply: o.reply }, ((o.timeout ?? 300) + 30) * 1000),
     find: (query, o = {}) => call('find', { query, ...o }),
     async bringToFront() {},
     setViewportSize: ({ width, height }) => call('resize', { width, height }),

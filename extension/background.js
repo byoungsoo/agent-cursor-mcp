@@ -6,6 +6,7 @@
 import {
   installLib, installCursor, removeCursor, snapshotPage, findInPage, locateRef, resolveLocator,
   readElement, prepareTyping, selectOptions, checkedState, pageHasText, installRecorder,
+  installAsk, removeAsk, waitDomQuiet,
 } from './page-scripts.js';
 
 const HOST_NAME = 'com.agentcursor.hub';
@@ -17,6 +18,23 @@ const COLOR_HEX = {
 const MAX_CONSOLE = 300;
 const MAX_NETWORK = 600;
 const MAX_TEACH_SHOTS = 80;
+
+// Methods allowed while the user has paused an agent (they only observe, never change the page).
+const ALLOWED_WHILE_PAUSED = new Set([
+  'snapshot', 'find', 'screenshot', 'console', 'network_requests', 'network_request', 'info', 'read',
+  'resolve', 'wait_for', 'ask_user', 'release', 'teach', 'pdf',
+]);
+const pausedError = (s) => new Error(
+  `PAUSED: the user paused ${s.agent} to take over the browser. Do not retry on your own. ` +
+  'Wait until the user tells you to continue (they press ▶ Resume), or call browser_ask_user to ask what to do.',
+);
+
+// Settings (popup): windowMode 'separate' = agents get their own Chrome window (same profile, so
+// the same logged-in sessions); 'current' = agent tab groups open in the user's focused window.
+const settings = { windowMode: 'separate' };
+chrome.storage.local.get('settings').then((r) => Object.assign(settings, r.settings || {})).catch(() => {});
+let agentWindowId = null;
+chrome.windows.onRemoved.addListener((id) => { if (id === agentWindowId) agentWindowId = null; });
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -67,6 +85,7 @@ async function onHubMessage(msg) {
     sessions.set(msg.session, {
       id: msg.session, agent: msg.agent, color, groupId: null,
       tabs: new Set(), current: null, cursor: new Map(), teach: null,
+      paused: false, ask: null, windowMode: msg.options?.windowMode || null,
     });
     return;
   }
@@ -85,6 +104,11 @@ async function onHubMessage(msg) {
       if (s.teach?.recording && !['teach', 'tabs', 'info', 'console', 'network_requests', 'network_request'].includes(msg.method)) {
         throw new Error('The user is recording a teach session in this tab. Wait until they press ■ Stop (or call agent_cursor_teach action=stop).');
       }
+      const listOnly = msg.method === 'tabs' && (msg.params?.action || 'list') === 'list';
+      if (s.paused && !ALLOWED_WHILE_PAUSED.has(msg.method) && !listOnly) throw pausedError(s);
+      if (s.ask && !ALLOWED_WHILE_PAUSED.has(msg.method) && !listOnly) {
+        throw new Error('Waiting for the user to answer browser_ask_user; do not act until they reply.');
+      }
       const result = await handler(s, msg.params || {});
       send({ type: 'res', session: msg.session, id: msg.id, result });
     } catch (e) {
@@ -99,15 +123,75 @@ chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
     reply({
       connected: !!port,
       error: lastError,
+      windowMode: settings.windowMode,
       sessions: [...sessions.values()].map((s) => ({
-        agent: s.agent, color: s.color, tabs: s.tabs.size, teaching: !!s.teach?.recording,
+        id: s.id, agent: s.agent, color: s.color, tabs: s.tabs.size, teaching: !!s.teach?.recording,
+        paused: s.paused, asking: !!s.ask,
       })),
     });
   } else if (msg?.type === 'reconnect') {
     connect();
     reply({ ok: true });
+  } else if (msg?.type === 'pause') {
+    const s = sessions.get(msg.session);
+    if (s) setPaused(s, !!msg.paused);
+    reply({ ok: !!s });
+  } else if (msg?.type === 'setWindowMode') {
+    settings.windowMode = msg.mode === 'current' ? 'current' : 'separate';
+    chrome.storage.local.set({ settings });
+    reply({ ok: true });
   }
   return false;
+});
+
+// Keyboard shortcut (chrome://extensions/shortcuts): pause every agent, or resume them all.
+chrome.commands.onCommand.addListener((cmd) => {
+  if (cmd !== 'toggle-pause') return;
+  const all = [...sessions.values()];
+  const pause = all.some((s) => !s.paused);
+  for (const s of all) setPaused(s, pause);
+});
+
+// ---------------- pause / take over ----------------
+
+function setPaused(s, paused) {
+  if (s.paused === paused) return;
+  s.paused = paused;
+  updateGroup(s);
+  for (const tabId of s.tabs) {
+    if (attached.has(tabId)) {
+      evalFn(tabId, (a) => window.__agentCursor?.setPaused(a.p), { p: paused }).catch(() => {});
+    }
+  }
+}
+
+function sessionForTab(tabId) {
+  for (const s of sessions.values()) if (s.tabs.has(tabId)) return s;
+  return null;
+}
+
+// Messages from our on-page UI (pause pill, ask banner) via the __agentCursorUser binding.
+function onUserEvent(tabId, payload) {
+  const s = sessionForTab(tabId);
+  if (!s) return;
+  let evt;
+  try { evt = JSON.parse(payload); } catch { return; }
+  if (evt.type === 'pause') setPaused(s, true);
+  else if (evt.type === 'resume') setPaused(s, false);
+  else if (evt.type === 'answer' && s.ask && s.ask.id === evt.id) {
+    s.ask.resolve({ answered: true, ok: !!evt.ok, text: String(evt.text || '').slice(0, 4000) });
+  }
+}
+
+chrome.notifications.onClicked.addListener(async (id) => {
+  const s = [...sessions.values()].find((x) => `ask-${x.id}` === id);
+  const tabId = s?.ask?.tabId;
+  if (tabId == null) return;
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  if (!tab) return;
+  await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
+  await chrome.tabs.update(tabId, { active: true }).catch(() => {});
+  chrome.notifications.clear(id);
 });
 
 // ---------------- tabs & groups ----------------
@@ -119,6 +203,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
     if (s.tabs.delete(tabId) && s.current === tabId) s.current = [...s.tabs].pop() ?? null;
     s.cursor.delete(tabId);
     if (s.teach?.tabId === tabId && s.teach.recording) finishTeach(s, 'tab closed');
+    if (s.ask?.tabId === tabId) s.ask.resolve({ answered: false, tabClosed: true });
   }
 });
 
@@ -130,17 +215,39 @@ async function groupAlive(groupId) {
 function groupTitle(s) {
   const sameName = [...sessions.values()].filter((o) => o.agent === s.agent);
   const n = sameName.indexOf(s);
-  return `Agent · ${s.agent}${n > 0 ? ` #${n + 1}` : ''}`;
+  const prefix = s.ask ? '❓ ' : s.paused ? '⏸ ' : '';
+  return `${prefix}Agent · ${s.agent}${n > 0 ? ` #${n + 1}` : ''}`;
+}
+
+async function updateGroup(s) {
+  if (await groupAlive(s.groupId)) {
+    await chrome.tabGroups.update(s.groupId, { title: groupTitle(s) }).catch(() => {});
+  }
 }
 
 async function newAgentTab(s, url = 'about:blank') {
   const group = await groupAlive(s.groupId);
   let windowId = group?.windowId;
+  let tab = null;
   if (windowId == null) {
-    const win = await chrome.windows.getLastFocused({ windowTypes: ['normal'] }).catch(() => null);
-    windowId = win?.id ?? (await chrome.windows.create({ focused: false })).id;
+    const mode = s.windowMode || settings.windowMode;
+    if (mode === 'separate') {
+      // One shared agent window (same profile => same cookies / logged-in sessions); each agent
+      // keeps its own tab group inside it, and the user's own window is never taken over.
+      const existing = agentWindowId != null ? await chrome.windows.get(agentWindowId).catch(() => null) : null;
+      if (existing) {
+        windowId = existing.id;
+      } else {
+        const win = await chrome.windows.create({ url, focused: false, type: 'normal' });
+        agentWindowId = windowId = win.id;
+        tab = win.tabs[0];
+      }
+    } else {
+      const win = await chrome.windows.getLastFocused({ windowTypes: ['normal'] }).catch(() => null);
+      windowId = win?.id ?? (await chrome.windows.create({ focused: false })).id;
+    }
   }
-  const tab = await chrome.tabs.create({ windowId, url, active: true });
+  if (!tab) tab = await chrome.tabs.create({ windowId, url, active: true });
   if (group) {
     await chrome.tabs.group({ tabIds: [tab.id], groupId: group.id });
   } else {
@@ -206,7 +313,7 @@ function st(tabId) {
   if (!t) {
     t = {
       dialog: null, dialogWaiters: [], console: [], network: [], netById: new Map(), netSeq: 0, navSeq: 0,
-      mainFrameId: null, fileChooser: null, dragData: null,
+      mainFrameId: null, fileChooser: null, dragData: null, inflight: new Map(),
     };
     tabState.set(tabId, t);
   }
@@ -254,11 +361,14 @@ chrome.debugger.onEvent.addListener((src, method, params) => {
       break;
     case 'Runtime.bindingCalled':
       if (params.name === '__agentCursorRecord') onRecorderEvent(tabId, params.payload);
+      else if (params.name === '__agentCursorUser') onUserEvent(tabId, params.payload);
       break;
     case 'Network.requestWillBeSent': {
       if (params.type === 'Document' && (!t.mainFrameId || params.frameId === t.mainFrameId) && params.requestId === params.loaderId) {
         t.navSeq++;
+        t.inflight.clear(); // the previous document's requests are cancelled
       }
+      if (!params.redirectResponse) t.inflight.set(params.requestId, { t: Date.now(), type: params.type || 'Other' });
       let e = t.netById.get(params.requestId);
       if (e && params.redirectResponse) {
         e.status = params.redirectResponse.status;
@@ -293,11 +403,13 @@ chrome.debugger.onEvent.addListener((src, method, params) => {
     case 'Network.loadingFinished': {
       const e = t.netById.get(params.requestId);
       if (e) { e.finished = true; e.size = params.encodedDataLength; }
+      t.inflight.delete(params.requestId);
       break;
     }
     case 'Network.loadingFailed': {
       const e = t.netById.get(params.requestId);
       if (e) { e.finished = true; e.failed = params.errorText || (params.canceled ? 'canceled' : 'failed'); }
+      t.inflight.delete(params.requestId);
       break;
     }
   }
@@ -321,6 +433,12 @@ async function attach(tabId) {
   attached.add(tabId);
   const send = (m, p) => chrome.debugger.sendCommand({ tabId }, m, p).catch(() => {});
   await Promise.all([send('Page.enable'), send('Runtime.enable'), send('Network.enable'), send('Log.enable')]);
+  // Our on-page UI talks back through this binding; focus emulation keeps pages "focused" while the
+  // agent window sits behind the user's window.
+  await Promise.all([
+    send('Runtime.addBinding', { name: '__agentCursorUser' }),
+    send('Emulation.setFocusEmulationEnabled', { enabled: true }),
+  ]);
   const tree = await chrome.debugger.sendCommand({ tabId }, 'Page.getFrameTree').catch(() => null);
   if (tree) st(tabId).mainFrameId = tree.frameTree.frame.id;
 }
@@ -391,7 +509,7 @@ function assertNoDialog(tabId) {
 
 async function ensureCursor(s, tabId) {
   const pos = s.cursor.get(tabId) || { x: 80, y: 80 };
-  await evalFn(tabId, installCursor, { label: s.agent, color: COLOR_HEX[s.color], x: pos.x, y: pos.y });
+  await evalFn(tabId, installCursor, { label: s.agent, color: COLOR_HEX[s.color], x: pos.x, y: pos.y, paused: s.paused });
 }
 
 async function moveCursor(s, tabId, x, y) {
@@ -484,11 +602,42 @@ async function pageInfo(tabId, message) {
   return { message, title: tab?.title, url: tab?.url };
 }
 
-async function settle(tabId) {
-  await sleep(350);
+// Request types that never block "idle": streaming / fire-and-forget / decorative.
+const IDLE_IGNORED = new Set(['WebSocket', 'EventSource', 'Ping', 'Image', 'Media', 'Font', 'Manifest',
+  'CSPViolationReport', 'Prefetch', 'Preflight', 'SignedExchange', 'Other']);
+
+// Resolves when no relevant request has been in flight for idleMs. Requests pending for more than
+// 8s (long-polling, analytics streams) are not waited for.
+async function waitNetworkIdle(tabId, { idleMs = 400, timeout = 4000 } = {}) {
+  const t = st(tabId);
+  const start = Date.now();
+  let quietSince = null;
+  while (Date.now() - start < timeout) {
+    if (t.dialog) return false;
+    const now = Date.now();
+    let busy = 0;
+    for (const r of t.inflight.values()) if (!IDLE_IGNORED.has(r.type) && now - r.t < 8000) busy++;
+    if (busy === 0) {
+      quietSince ??= now;
+      if (now - quietSince >= idleMs) return true;
+    } else {
+      quietSince = null;
+    }
+    await sleep(100);
+  }
+  return false;
+}
+
+// After an action: wait for navigation, then network idle, then the DOM to stop changing.
+async function settle(tabId, { networkTimeout = 4000 } = {}) {
+  await sleep(150);
   if (st(tabId).dialog) return;
   const tab = await chrome.tabs.get(tabId).catch(() => null);
   if (tab?.status === 'loading') await waitForLoad(tabId, { timeout: 15000, needLoadingWithin: 0 });
+  if (st(tabId).dialog) return;
+  await waitNetworkIdle(tabId, { timeout: networkTimeout });
+  if (st(tabId).dialog) return;
+  await evalFn(tabId, waitDomQuiet, { quietMs: 200, timeout: 1500 }).catch(() => {});
 }
 
 async function snapshot(s, tabId, params = {}) {
@@ -497,9 +646,148 @@ async function snapshot(s, tabId, params = {}) {
     const tab = await chrome.tabs.get(tabId);
     return { url: tab.url, title: tab.title, elements: [], text: '', dialog: `${d.type}: "${d.message}" — use browser_handle_dialog` };
   }
-  const snap = await evalFn(tabId, snapshotPage, params);
+  let snap;
+  if (params.mode !== 'dom') {
+    try { snap = await ariaSnapshot(tabId, params); } catch (e) { snap = null; params = { ...params, fallback: String(e?.message || e) }; }
+  }
+  if (!snap) {
+    snap = await evalFn(tabId, snapshotPage, params);
+    if (params.fallback) snap.note = `accessibility tree unavailable (${params.fallback}); DOM snapshot shown`;
+  }
   ensureCursor(s, tabId).catch(() => {});
   return snap;
+}
+
+// ---------------- accessibility-tree snapshot ----------------
+
+const AX_INTERACTIVE = new Set(['button', 'link', 'textbox', 'searchbox', 'checkbox', 'radio', 'combobox', 'listbox',
+  'option', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'tab', 'switch', 'slider', 'spinbutton', 'treeitem',
+  'MenuListOption', 'scrollbar', 'gridcell', 'columnheader', 'rowheader']);
+const AX_FLATTEN = new Set(['generic', 'none', 'presentation', 'GenericContainer', 'Section', 'LayoutTable',
+  'LayoutTableRow', 'LayoutTableCell', 'Pre', 'Div', 'Unknown', 'LabelText', 'label']);
+const AX_DROP = new Set(['InlineTextBox', 'LineBreak', 'ListMarker']);
+const AX_NAME_FROM_CONTENT = new Set(['button', 'link', 'heading', 'tab', 'menuitem', 'menuitemcheckbox', 'menuitemradio',
+  'option', 'MenuListOption', 'checkbox', 'radio', 'switch', 'treeitem', 'cell', 'gridcell', 'columnheader', 'rowheader',
+  'label', 'legend', 'caption', 'figcaption', 'image', 'img', 'tooltip', 'DisclosureTriangle', 'summary']);
+const AX_VALUE_ROLES = new Set(['textbox', 'searchbox', 'combobox', 'spinbutton', 'slider', 'listbox']);
+const NO_REF_FOCUSABLE = new Set(['RootWebArea', 'WebArea', 'Iframe', 'document', 'IframePresentational']);
+
+async function ariaSnapshot(tabId, params) {
+  const maxLines = params.maxElements ?? 400;
+  const maxChars = params.maxText ?? 15000;
+  await evalFn(tabId, () => true); // makes sure __agentLib exists for ref registration
+  const { nodes } = await cdp(tabId, 'Accessibility.getFullAXTree', {}, 20000);
+  if (!nodes?.length) throw new Error('empty accessibility tree');
+  const byId = new Map(nodes.map((n) => [n.nodeId, n]));
+  const root = nodes.find((n) => !n.parentId) || nodes[0];
+  const clip = (v, n) => String(v ?? '').replace(/\s+/g, ' ').trim().slice(0, n);
+  const prop = (n, k) => n.properties?.find((p) => p.name === k)?.value?.value;
+
+  function build(n) {
+    if (!n) return [];
+    const role = n.role?.value || '';
+    const kids = () => (n.childIds || []).flatMap((id) => build(byId.get(id)));
+    if (AX_DROP.has(role)) return [];
+    if (role === 'StaticText') {
+      const t = clip(n.name?.value, 300);
+      return t ? [{ text: t }] : [];
+    }
+    const name = clip(n.name?.value, 120);
+    if (n.ignored || (AX_FLATTEN.has(role) && !name) || role === 'RootWebArea') return kids();
+    const item = { role, name, backend: n.backendDOMNodeId, props: {} };
+    for (const k of ['checked', 'disabled', 'expanded', 'selected', 'level', 'required', 'focused', 'pressed', 'invalid']) {
+      const v = prop(n, k);
+      if (v !== undefined && v !== false && v !== 'false') item.props[k] = v;
+    }
+    if (prop(n, 'checked') === 'false') item.props.checked = 'false';
+    const value = n.value?.value;
+    if (AX_VALUE_ROLES.has(role) && value !== undefined && value !== '') item.value = clip(value, 120);
+    const focusable = prop(n, 'focusable') === true;
+    item.wantsRef = AX_INTERACTIVE.has(role) || (focusable && !NO_REF_FOCUSABLE.has(role));
+    let children = role === 'combobox' ? [] : kids(); // native <select> options are noise; use select_option
+    if (AX_NAME_FROM_CONTENT.has(role) && name) children = children.filter((c) => !c.text);
+    item.children = tidy(children);
+    return [item];
+  }
+  // Merge adjacent text runs and drop text that only repeats a neighbouring control's name
+  // (e.g. the text of a <label> wrapping its input).
+  function tidy(list) {
+    const kept = list.filter((c, i) => !(c.text && [list[i - 1], list[i + 1]].some((nb) => nb && !nb.text && nb.name &&
+      (nb.name === c.text || nb.name.startsWith(c.text)))));
+    const out = [];
+    for (const c of kept) {
+      const last = out[out.length - 1];
+      if (c.text && last?.text) last.text = clip(`${last.text} ${c.text}`, 400);
+      else out.push(c.text ? { ...c } : c);
+    }
+    return out;
+  }
+  const items = tidy(build(root));
+
+  // Register refs for interactive nodes in one batch: resolve DOM nodes, then a single page call.
+  const need = [];
+  (function walk(list) { for (const it of list) { if (it.wantsRef && it.backend) need.push(it); if (it.children) walk(it.children); } })(items);
+  const info = new Map();
+  for (let i = 0; i < need.length; i += 150) {
+    const chunk = need.slice(i, i + 150);
+    const objs = await Promise.all(chunk.map((it) => cdp(tabId, 'DOM.resolveNode', { backendNodeId: it.backend, objectGroup: 'agent-snap' })
+      .then((r) => r.object?.objectId).catch(() => null)));
+    const pairs = chunk.map((it, k) => [it, objs[k]]).filter(([, o]) => o);
+    if (!pairs.length) continue;
+    const r = await cdp(tabId, 'Runtime.callFunctionOn', {
+      objectId: pairs[0][1],
+      functionDeclaration: `function (...els) {
+        const L = window.__agentLib;
+        return els.map((e) => {
+          if (!e || e.nodeType !== 1) return null;
+          const b = e.getBoundingClientRect();
+          return [L.refFor(e), e.tagName === 'A' && e.href && !e.href.startsWith('javascript:') ? e.href.slice(0, 120) : '',
+            b.bottom < 0 || b.top > innerHeight || b.right < 0 || b.left > innerWidth, (e.type || '') === 'password'];
+        });
+      }`,
+      arguments: pairs.map(([, o]) => ({ objectId: o })),
+      returnByValue: true,
+    });
+    (r.result?.value || []).forEach((v, k) => { if (v) info.set(pairs[k][0], v); });
+  }
+  cdp(tabId, 'Runtime.releaseObjectGroup', { objectGroup: 'agent-snap' }).catch(() => {});
+
+  const lines = [];
+  let chars = 0, truncated = false, refs = 0;
+  const push = (l) => {
+    if (lines.length >= maxLines || chars + l.length > maxChars) { truncated = true; return false; }
+    lines.push(l); chars += l.length + 1; return true;
+  };
+  function print(list, depth) {
+    for (const it of list) {
+      if (truncated) return;
+      const ind = '  '.repeat(depth);
+      if (it.text) { push(`${ind}- text: ${it.text}`); continue; }
+      let l = `${ind}- ${it.role}${it.name ? ` "${it.name}"` : ''}`;
+      const v = info.get(it);
+      if (v) { l += ` [ref=${v[0]}]`; refs++; }
+      const p = it.props;
+      if (p.checked !== undefined) l += p.checked === 'mixed' ? ' [mixed]' : p.checked === 'false' ? ' [unchecked]' : ' [checked]';
+      if (p.pressed !== undefined) l += ' [pressed]';
+      if (p.selected) l += ' [selected]';
+      if (p.expanded !== undefined) l += ' [expanded]';
+      if (p.disabled) l += ' [disabled]';
+      if (p.required) l += ' [required]';
+      if (p.invalid && p.invalid !== 'false') l += ' [invalid]';
+      if (p.focused) l += ' [focused]';
+      if (p.level) l += ` [level=${p.level}]`;
+      if (it.value !== undefined && !(v && v[3])) l += ` value="${it.value}"`;
+      if (v && v[1]) l += ` -> ${v[1]}`;
+      if (v && v[2]) l += ' (offscreen)';
+      const kids = it.children || [];
+      if (kids.length === 1 && kids[0].text) { push(`${l}: ${kids[0].text}`); continue; }
+      if (!push(kids.length ? `${l}:` : l)) return;
+      print(kids, depth + 1);
+    }
+  }
+  print(items, 0);
+  const tab = await chrome.tabs.get(tabId);
+  return { mode: 'aria', url: tab.url, title: tab.title, tree: lines.join('\n'), refs, truncated };
 }
 
 function checkUrl(url) {
@@ -546,6 +834,8 @@ const HANDLERS = {
       await chrome.tabs.update(tabId, { url: href });
       await loaded;
     }
+    await attach(tabId).catch(() => {});
+    await settle(tabId);
     return snapshot(s, tabId);
   },
 
@@ -555,6 +845,7 @@ const HANDLERS = {
     const loaded = waitForLoad(tabId, { timeout: 15000 });
     await chrome.tabs.goBack(tabId).catch(() => { throw new Error('No previous page in this agent tab.'); });
     await loaded;
+    await settle(tabId);
     return snapshot(s, tabId);
   },
 
@@ -875,9 +1166,13 @@ const HANDLERS = {
     return pageInfo(tabId, `Viewport of this agent tab set to ${width}x${height} (your window is not resized)`);
   },
 
-  async wait_for(s, { text, textGone, seconds, timeout = 15 }) {
+  async wait_for(s, { text, textGone, seconds, timeout = 15, networkIdle }) {
     const tabId = await currentTab(s);
     if (seconds) await sleep(seconds * 1000);
+    if (networkIdle) {
+      const ok = await waitNetworkIdle(tabId, { timeout: timeout * 1000, idleMs: 500 });
+      if (!ok && !text && !textGone) return pageInfo(tabId, `Network still busy after ${timeout}s`);
+    }
     const deadline = Date.now() + timeout * 1000;
     if (text) {
       while (!(await evalFn(tabId, pageHasText, { text }).catch(() => false))) {
@@ -917,8 +1212,94 @@ const HANDLERS = {
       params.captureBeyondViewport = true;
       params.clip = { x: 0, y: 0, width: Math.ceil(size.width), height: Math.min(Math.ceil(size.height), 16000), scale: 1 };
     }
-    const r = await cdp(tabId, 'Page.captureScreenshot', params, 30000);
-    return { data: r.data, mimeType: `image/${format}` };
+    await evalFn(tabId, () => window.__agentCursor?.showControl(false)).catch(() => {});
+    try {
+      const r = await cdp(tabId, 'Page.captureScreenshot', params, 30000);
+      return { data: r.data, mimeType: `image/${format}` };
+    } finally {
+      evalFn(tabId, () => window.__agentCursor?.showControl(true)).catch(() => {});
+    }
+  },
+
+  async pdf(s, { landscape = false, printBackground = true, scale = 1, paper = 'A4', method = 'auto' }) {
+    const tabId = await currentTab(s);
+    assertNoDialog(tabId);
+    const PAPER = { A4: [8.27, 11.69], A3: [11.69, 16.54], Letter: [8.5, 11], Legal: [8.5, 14] };
+    const [pw, ph] = PAPER[paper] || PAPER.A4;
+    const hide = (on) => evalFn(tabId, (a) => {
+      const c = window.__agentCursor;
+      if (c) { c.host.style.display = a.on ? 'none' : ''; c.showControl(!a.on); }
+    }, { on }).catch(() => {});
+    await hide(true);
+    let reason = '';
+    try {
+      if (method !== 'image') {
+        try {
+          const r = await cdp(tabId, 'Page.printToPDF', {
+            landscape, printBackground, scale, paperWidth: pw, paperHeight: ph, transferMode: 'ReturnAsBase64',
+          }, 60000);
+          return { kind: 'pdf', data: r.data };
+        } catch (e) {
+          reason = String(e?.message || e);
+          if (method === 'print') throw new Error(`Page.printToPDF failed: ${reason}`);
+        }
+      }
+      // Fallback for regular (headed) Chrome, where printToPDF may be unavailable:
+      // full-page screenshots sliced to the paper ratio, assembled into a PDF by the MCP server.
+      await focusTab(tabId);
+      const m = await cdp(tabId, 'Page.getLayoutMetrics');
+      const size = m.cssContentSize || m.contentSize;
+      const W = Math.ceil(size.width), H = Math.ceil(size.height);
+      const [pageWIn, pageHIn] = landscape ? [ph, pw] : [pw, ph];
+      const sliceH = Math.max(200, Math.round((W * pageHIn) / pageWIn));
+      const tiles = [];
+      for (let y = 0; y < H && tiles.length < 60; y += sliceH) {
+        const h = Math.min(sliceH, H - y);
+        const r = await cdp(tabId, 'Page.captureScreenshot', {
+          format: 'jpeg', quality: 85, captureBeyondViewport: true, clip: { x: 0, y, width: W, height: h, scale: 1 },
+        }, 30000);
+        tiles.push({ data: r.data, cssW: W, cssH: h });
+      }
+      return { kind: 'images', tiles, pageWIn, pageHIn, truncated: H > sliceH * 60, reason };
+    } finally {
+      await hide(false);
+    }
+  },
+
+  async ask_user(s, { message, reply, timeout = 300, okLabel, noLabel }) {
+    if (s.ask) throw new Error('Already waiting for the user to answer.');
+    const tabId = await currentTab(s);
+    await attach(tabId);
+    const id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    const opts = { id, agent: s.agent, color: COLOR_HEX[s.color], message, reply: !!reply, okLabel, noLabel };
+    const src = `(${installAsk.toString()})(${JSON.stringify(opts)});`;
+    // Re-inject on every new document while open (login redirects, SSO hops).
+    const { identifier } = await cdp(tabId, 'Page.addScriptToEvaluateOnNewDocument', { source: src });
+    await cdp(tabId, 'Runtime.evaluate', { expression: src }).catch(() => {});
+    await chrome.tabs.update(tabId, { active: true }).catch(() => {});
+    let resolveFn;
+    const answered = new Promise((r) => { resolveFn = r; });
+    s.ask = { id, tabId, resolve: (v) => resolveFn(v) };
+    updateGroup(s);
+    chrome.notifications.create(`ask-${s.id}`, {
+      type: 'basic', iconUrl: chrome.runtime.getURL('icons/icon128.png'),
+      title: `${s.agent} needs you`, message: String(message).slice(0, 200), priority: 2, requireInteraction: true,
+    }).catch?.(() => {});
+    const timer = setTimeout(() => resolveFn({ answered: false, timedOut: true }), timeout * 1000);
+    try {
+      const a = await answered;
+      const info = await pageInfo(tabId, '');
+      return { ...a, url: info.url, title: info.title };
+    } finally {
+      clearTimeout(timer);
+      s.ask = null;
+      updateGroup(s);
+      chrome.notifications.clear(`ask-${s.id}`);
+      if (attached.has(tabId)) {
+        await cdp(tabId, 'Page.removeScriptToEvaluateOnNewDocument', { identifier }).catch(() => {});
+        await evalFn(tabId, removeAsk).catch(() => {});
+      }
+    }
   },
 
   async evaluate(s, { expression, ref }) {
@@ -966,6 +1347,8 @@ const HANDLERS = {
 
   async release(s) {
     if (s.teach?.recording) await finishTeach(s, 'released');
+    s.ask?.resolve({ answered: false, released: true });
+    s.paused = false;
     await releaseSession(s);
     return { message: 'Released agent tabs (left open for you).' };
   },
@@ -1077,6 +1460,7 @@ const TEACH = {
 };
 
 async function releaseSession(s) {
+  s.ask?.resolve({ answered: false, released: true });
   for (const tabId of s.tabs) {
     if (attached.has(tabId)) {
       await evalFn(tabId, removeCursor).catch(() => {});

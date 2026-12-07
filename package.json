@@ -1,6 +1,6 @@
 {
   "name": "agent-cursor-mcp",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "MCP server that drives your own Chrome with a separate, visible agent cursor and a tab group per agent",
   "type": "module",
   "license": "MIT",

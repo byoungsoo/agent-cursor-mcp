@@ -50,7 +50,8 @@ const server = net.createServer((sock) => {
       sessions.set(session, sock);
       const agent = String(msg.agent || 'agent').slice(0, 40);
       log('session open', session, agent);
-      toExtension({ type: 'session-open', session, agent });
+      const windowMode = ['separate', 'current'].includes(msg.options?.windowMode) ? msg.options.windowMode : undefined;
+      toExtension({ type: 'session-open', session, agent, options: { windowMode } });
       writeLine(sock, { type: 'welcome', session });
     } else if (msg.type === 'req' && opened) {
       toExtension({ type: 'req', session, id: msg.id, method: msg.method, params: msg.params || {} });

@@ -40,8 +40,13 @@ const PAGE = `<!doctype html><title>Kitchen Sink</title>
 <label><input type="checkbox" id="tos"> Accept terms</label>
 <button data-testid="save" onclick="document.getElementById('r').textContent='saved '+document.getElementById('city').value+' '+document.getElementById('tos').checked">Save</button>
 <p id="r">-</p><p>viewport <span id="vw"></span></p><script>setInterval(()=>vw.textContent=innerWidth,200)</script>`;
+const SLOW = `<!doctype html><title>Slow</title><button onclick="fetch('/api/slow').then(r=>r.json()).then(j=>{document.getElementById('o').textContent='loaded '+j.n})">Load data</button><p id="o">empty</p>`;
 const srv = http.createServer((q, r) => {
+  if (q.url === '/api/slow') { setTimeout(() => { r.setHeader('content-type', 'application/json'); r.end('{"n":42}'); }, 1200); return; }
   if (q.url.startsWith('/api/')) { r.setHeader('content-type', 'application/json'); r.end('{"ok":true,"n":7}'); return; }
+  if (q.url === '/slow') { r.setHeader('content-type', 'text/html'); r.end(SLOW); return; }
+  if (q.url === '/login') { r.setHeader('content-type', 'text/html'); r.end('<title>Login</title><form action="/after"><input name="u"><button>Sign in</button></form>'); return; }
+  if (q.url.startsWith('/after')) { r.setHeader('content-type', 'text/html'); r.end('<title>Welcome</title><h1>Welcome back</h1>'); return; }
   r.setHeader('content-type', 'text/html');
   r.end(q.url === '/done' ? '<title>Done</title><h2 id="msg">Thanks, order placed</h2>' : q.url === '/shop' ? `<title>Shop</title><label>Qty <input id="qty"></label><select id="sz"><option>S</option><option>M</option></select><button onclick="location='/done'">Place order</button>` : PAGE);
 });
@@ -63,29 +68,36 @@ const call = async (name, args = {}, expect) => {
   const t = r.content.map((x) => x.type === 'text' ? x.text : `<${x.type}>`).join('\n');
   const ok = expect ? (typeof expect === 'function' ? expect(t, r) : t.includes(expect)) : !r.isError;
   if (!ok) fails++;
-  console.log(`${ok ? 'PASS' : 'FAIL'} ${name} ${JSON.stringify(args).slice(0, 90)}\n     ${t.replace(/\n/g, '\n     ').slice(0, ok ? 300 : 1500)}`);
+  console.log(`${ok ? 'PASS' : 'FAIL'} ${name} ${JSON.stringify(args).slice(0, 90)}\n     ${t.replace(/\n/g, '\n     ').slice(0, process.env.E2E_VERBOSE ? 100000 : ok ? 300 : 1500)}`);
   return t;
 };
 const refOf = (t, re) => t.match(re)?.[1];
 
 let s = await call('browser_navigate', { url: base });
+// accessibility-tree snapshot (default)
+for (const want of ['heading "Sink" [level=1]', 'button "Ask" [ref=', 'checkbox "Accept terms" [ref=', '[unchecked]', 'textbox "City" [ref=']) {
+  if (!s.includes(want)) { fails++; console.log('FAIL aria snapshot missing', want); } else console.log('PASS aria snapshot has', want);
+}
+const ariaRef = (t, role, name) => t.match(new RegExp(`${role} "${name}[^"]*" \\[ref=(e\\d+)\\]`))?.[1];
+const sd = await call('browser_snapshot', { mode: 'dom' }, 'Interactive elements');
+if (ariaRef(s, 'button', 'Ask') !== refOf(sd, /\[(e\d+)\] button "Ask"/)) { fails++; console.log('FAIL aria and dom refs differ'); } else console.log('PASS aria and dom refs are the same stable ref');
 await call('browser_find', { query: 'drop' }, 'Drop zone');
 // dialog
-await call('browser_click', { ref: refOf(s, /\[(e\d+)\] button "Ask"/) }, 'confirm dialog opened');
+await call('browser_click', { ref: refOf(sd, /\[(e\d+)\] button "Ask"/) }, 'confirm dialog opened');
 await call('browser_snapshot', {}, 'Open dialog');
 await call('browser_handle_dialog', { accept: true }, 'Accepted confirm');
 await call('browser_evaluate', { function: '() => document.getElementById("r").textContent' }, 'confirmed');
 // console + network
-await call('browser_click', { ref: refOf(s, /\[(e\d+)\] button "Log and fetch"/) });
+await call('browser_click', { ref: refOf(sd, /\[(e\d+)\] button "Log and fetch"/) });
 await call('browser_wait_for', { text: 'api:true' });
 await call('browser_console_messages', {}, (t) => t.includes('hello from page 42') && t.includes('[error] bad thing'));
 await call('browser_console_messages', { level: 'error' }, (t) => !t.includes('hello'));
 const nl = await call('browser_network_requests', {}, '/api/data?x=1');
 await call('browser_network_request', { index: Number(nl.match(/#(\d+) POST/)[1]) }, (t) => t.includes('{"ok":true,"n":7}') && t.includes('{"q":1}'));
 // upload direct + via chooser
-await call('browser_file_upload', { ref: refOf(s, /\[(e\d+)\] textbox[^\n]*type=file|\[(e\d+)\] [^\n]*type=file/) || 'e3', paths: [upFile] });
+await call('browser_file_upload', { ref: refOf(sd, /\[(e\d+)\] textbox[^\n]*type=file|\[(e\d+)\] [^\n]*type=file/) || 'e3', paths: [upFile] });
 await call('browser_evaluate', { function: 'document.getElementById("r").textContent' }, 'file:upload.txt');
-await call('browser_file_upload', { ref: refOf(s, /\[(e\d+)\] button "Choose file"/), paths: [upFile] });
+await call('browser_file_upload', { ref: refOf(sd, /\[(e\d+)\] button "Choose file"/), paths: [upFile] });
 await call('browser_evaluate', { function: 'document.getElementById("r").textContent' }, 'file2:upload.txt');
 // drag & drop
 s = await call('browser_snapshot');
@@ -152,6 +164,94 @@ console.log('screenshots', fs.readdirSync(path.join(dir, 'screenshots')));
 // replay it with different params
 await call('browser_run_code_unsafe', { path: path.join(dir, 'replay.js'), params: { qty: '5' } }, (t) => !t.includes('FAIL') && t.includes('ok   check'));
 await call('browser_evaluate', { function: 'location.pathname' }, '/done');
+
+// ---------- v0.3: separate agent window ----------
+const wins = await sw.evaluate(async () => {
+  const groups = await chrome.tabGroups.query({});
+  const all = await chrome.windows.getAll();
+  return { groupWindows: groups.map((g) => g.windowId), windows: all.map((w) => w.id) };
+});
+const firstWindow = wins.windows[0];
+const ok1 = wins.groupWindows.length && wins.groupWindows.every((w) => w !== firstWindow);
+if (!ok1) fails++;
+console.log(`${ok1 ? 'PASS' : 'FAIL'} separate mode: agent group lives in its own window ${JSON.stringify(wins)}`);
+
+// ---------- v0.3: network idle + DOM settle ----------
+await call('browser_navigate', { url: base + '/slow' });
+const slow = await call('browser_snapshot');
+await call('browser_click', { ref: ariaRef(slow, 'button', 'Load data') });
+await call('browser_evaluate', { function: 'document.getElementById("o").textContent' }, 'loaded 42'); // no explicit wait
+
+// ---------- v0.3: pause / take over via the on-page pill ----------
+const agentTab = () => ctx.pages().find((p) => p.url().startsWith(base + '/slow'));
+const pill = agentTab().locator('agent-cursor-control');
+await pill.waitFor({ state: 'attached' });
+let pb = await pill.boundingBox();
+await agentTab().mouse.click(pb.x + pb.width - 30, pb.y + pb.height / 2); // ⏸ Pause
+await agentTab().waitForTimeout(300);
+await call('browser_click', { ref: ariaRef(slow, 'button', 'Load data') }, 'PAUSED');
+await call('browser_snapshot', {}, 'Load data');               // read-only still allowed
+await call('browser_tabs', { action: 'list' }, '/slow');
+const titleWhilePaused = await sw.evaluate(async () => (await chrome.tabGroups.query({})).map((g) => g.title));
+const ok2 = titleWhilePaused.some((t) => t.startsWith('⏸ '));
+if (!ok2) fails++;
+console.log(`${ok2 ? 'PASS' : 'FAIL'} paused group title ${JSON.stringify(titleWhilePaused)}`);
+pb = await pill.boundingBox();
+await agentTab().mouse.click(pb.x + pb.width - 34, pb.y + pb.height / 2); // ▶ Resume
+await agentTab().waitForTimeout(300);
+await call('browser_click', { ref: ariaRef(slow, 'button', 'Load data') }, 'Clicked');
+
+// ---------- v0.3: ask the user (survives navigation, with a reply) ----------
+await call('browser_navigate', { url: base + '/login' });
+const asking = call('browser_ask_user', { message: 'Please sign in, then press Done.', reply: true, timeout: 60 },
+  (t) => t.includes('pressed Done') && t.includes('Reply: signed in as bys') && t.includes('Welcome'));
+const lt = () => ctx.pages().find((p) => p.url().startsWith(base + '/login') || p.url().startsWith(base + '/after'));
+await lt().locator('agent-cursor-ask').waitFor({ state: 'attached' });
+await call('browser_click', { ref: 'e1' }, 'Waiting for the user');  // agent is blocked while asking
+await lt().fill('input[name=u]', 'bys');
+await lt().click('text=Sign in');                                    // user navigates: banner must come back
+await lt().waitForURL(/after/);
+const ask = lt().locator('agent-cursor-ask');
+await ask.waitFor({ state: 'attached', timeout: 5000 });
+const ab = await ask.boundingBox();
+await lt().mouse.click(ab.x + ab.width / 2, ab.y + ab.height - 81);  // reply textarea
+await lt().keyboard.type('signed in as bys');
+await lt().mouse.click(ab.x + ab.width - 16 - 32, ab.y + ab.height - 14 - 13); // Done
+await asking;
+const gone = await lt().locator('agent-cursor-ask').count();
+if (gone) fails++;
+console.log(`${gone ? 'FAIL' : 'PASS'} ask banner removed after answer`);
+const t2 = call('browser_ask_user', { message: 'Will time out', timeout: 10 }, 'No answer within 10s');
+await t2;
+
+// ---------- v0.3: PDF ----------
+const checkPdf = (file) => {
+  const b = fs.readFileSync(file);
+  const str = b.toString('latin1');
+  const sx = Number(/startxref\s+(\d+)/.exec(str)?.[1]);
+  const xrefOk = str.slice(sx, sx + 4) === 'xref';
+  const pages = (str.match(/\/Type\s*\/Page[^s]/g) || []).length;
+  return b.slice(0, 5).toString() === '%PDF-' && (xrefOk || str.includes('/Linearized') || str.includes('/XRef')) && pages > 0;
+};
+await call('browser_navigate', { url: base });
+const pdf1 = path.join(OUT, 'print.pdf');
+await call('browser_pdf_save', { filename: pdf1 }, (t) => t.includes('printed PDF') && checkPdf(pdf1));
+const pdf2 = path.join(OUT, 'image.pdf');
+await call('browser_pdf_save', { filename: pdf2, method: 'image' }, (t) => t.includes('image PDF') && checkPdf(pdf2));
+console.log('PDF files', pdf1, pdf2);
+
+// ---------- v0.3: "current window" mode for another agent ----------
+const c2 = new Client({ name: 'codex', version: '1' });
+await c2.connect(new StdioClientTransport({ command: process.execPath, args: [`${PROJ}/src/mcp-server.js`], env: { ...env, AGENT_CURSOR_WINDOW: 'current' }, stderr: 'inherit' }));
+await c2.callTool({ name: 'browser_navigate', arguments: { url: base + '/two' } });
+const g2 = await sw.evaluate(async () => (await chrome.tabGroups.query({})).map((g) => ({ t: g.title, w: g.windowId })));
+const agentWin = g2.find((g) => g.t.includes('claude-code'))?.w;
+const codexWin = g2.find((g) => g.t.includes('codex'))?.w;
+const ok3 = codexWin != null && codexWin !== agentWin;
+if (!ok3) fails++;
+console.log(`${ok3 ? 'PASS' : 'FAIL'} current-window mode opens outside the shared agent window ${JSON.stringify(g2)}`);
+await c2.close();
+
 console.log('\nFAILS:', fails);
 process.exitCode = fails ? 1 : 0;
 await c.close(); await ctx.close(); srv.close();

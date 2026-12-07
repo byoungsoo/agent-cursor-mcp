@@ -81,7 +81,7 @@ export function installLib() {
     for (const el of root.querySelectorAll('*')) if (el.shadowRoot) allDeep(el.shadowRoot, selector, out);
     return out;
   }
-  const isOurs = (el) => !!el.closest?.('agent-cursor,agent-cursor-recorder');
+  const isOurs = (el) => !!el.closest?.('agent-cursor,agent-cursor-recorder,agent-cursor-control,agent-cursor-ask');
 
   function interactive(root = document) {
     return [...new Set(allDeep(root, INTERACTIVE))].filter((el) => !isOurs(el) && visible(el));
@@ -169,13 +169,17 @@ export function installLib() {
 }
 
 export function installCursor(opts) {
-  const { label, color, x, y } = opts;
+  const { label, color, x, y, paused } = opts;
   const existing = window.__agentCursor;
   if (existing && existing.host.isConnected) {
     existing.setLabel(label, color);
+    existing.setPaused(!!paused);
     return existing.pos();
   }
+  const font = '-apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+  // aria-hidden keeps our overlay out of the accessibility-tree snapshot.
   const host = document.createElement('agent-cursor');
+  host.setAttribute('aria-hidden', 'true');
   host.style.cssText = [
     'all: initial', 'position: fixed', 'left: 0', 'top: 0', 'z-index: 2147483647',
     'pointer-events: none', 'display: block', 'width: 0', 'height: 0',
@@ -190,9 +194,10 @@ export function installCursor(opts) {
     svg { position: absolute; left: -2px; top: -2px; width: 26px; height: 26px;
           filter: drop-shadow(0 1px 2px rgba(0,0,0,.45)); }
     .label { position: absolute; left: 16px; top: 19px; white-space: nowrap;
-             font: 600 11px/1 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+             font: 600 11px/1 ${font};
              color: #fff; padding: 4px 7px; border-radius: 10px;
              box-shadow: 0 1px 3px rgba(0,0,0,.35); animation: pulse 1.6s ease-in-out infinite; }
+    .paused .label { animation: none; }
     @keyframes pulse { 0%,100% { opacity: 1; transform: scale(1); } 50% { opacity: .72; transform: scale(.94); } }
     .ripple { position: absolute; left: -14px; top: -14px; width: 28px; height: 28px; border-radius: 50%;
               border: 2px solid var(--c); opacity: 0; }
@@ -222,14 +227,53 @@ export function installCursor(opts) {
   root.append(style, wrap);
   document.documentElement.appendChild(host);
 
-  let cx = x, cy = y;
+  // Pause / take-over control (bottom-left). The only clickable part of the overlay.
+  const ctl = document.createElement('agent-cursor-control');
+  ctl.setAttribute('aria-hidden', 'true');
+  ctl.style.cssText = 'all: initial; position: fixed; left: 12px; bottom: 12px; z-index: 2147483647; display: block;';
+  const croot = ctl.attachShadow({ mode: 'closed' });
+  const cstyle = document.createElement('style');
+  cstyle.textContent = `
+    .pill { display: flex; align-items: center; gap: 6px; font: 600 11px/1 ${font}; color: #fff;
+            background: rgba(32,33,36,.92); padding: 5px 5px 5px 9px; border-radius: 14px;
+            box-shadow: 0 2px 8px rgba(0,0,0,.35); }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--c); }
+    .name { max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    button { all: unset; cursor: pointer; font: 600 11px/1 ${font}; color: #fff; background: #3c4043;
+             padding: 5px 8px; border-radius: 10px; }
+    button:hover { background: #5f6368; }
+    .paused button { background: #188038; }
+  `;
+  const pill = document.createElement('div');
+  pill.className = 'pill';
+  const dot = document.createElement('span'); dot.className = 'dot';
+  const nm = document.createElement('span'); nm.className = 'name';
+  const btn = document.createElement('button');
+  pill.append(dot, nm, btn);
+  croot.append(cstyle, pill);
+  document.documentElement.appendChild(ctl);
+
+  let cx = x, cy = y, isPaused = false, curLabel = label, curColor = color;
+  const render = () => {
+    lab.textContent = isPaused ? `⏸ ${curLabel}` : curLabel;
+    lab.style.background = isPaused ? '#5f6368' : curColor;
+    wrap.style.setProperty('--c', curColor);
+    wrap.classList.toggle('paused', isPaused);
+    pill.style.setProperty('--c', isPaused ? '#9aa0a6' : curColor);
+    pill.classList.toggle('paused', isPaused);
+    nm.textContent = isPaused ? `${curLabel} paused — your turn` : `${curLabel} is working`;
+    btn.textContent = isPaused ? '▶ Resume' : '⏸ Pause';
+  };
+  btn.addEventListener('click', (e) => {
+    e.preventDefault(); e.stopPropagation();
+    try { window.__agentCursorUser(JSON.stringify({ type: isPaused ? 'resume' : 'pause' })); } catch {}
+  }, true);
+
   const api = {
     host,
-    setLabel(text, c) {
-      lab.textContent = text;
-      lab.style.background = c;
-      wrap.style.setProperty('--c', c);
-    },
+    setLabel(text, c) { curLabel = text; curColor = c; render(); },
+    setPaused(p) { isPaused = p; render(); },
+    showControl(show) { ctl.style.display = show ? 'block' : 'none'; },
     moveTo(nx, ny, ms) {
       const d = Math.hypot(nx - cx, ny - cy);
       const dur = ms ?? Math.round(Math.min(700, Math.max(180, d * 0.9)));
@@ -244,18 +288,82 @@ export function installCursor(opts) {
       ripple.classList.add('go');
     },
     pos() { return { x: cx, y: cy }; },
-    remove() { host.remove(); delete window.__agentCursor; },
+    remove() { host.remove(); ctl.remove(); delete window.__agentCursor; },
   };
-  api.setLabel(label, color);
+  isPaused = !!paused;
+  render();
   window.__agentCursor = api;
   new MutationObserver(() => {
-    if (!host.isConnected && window.__agentCursor === api) document.documentElement.appendChild(host);
+    if (window.__agentCursor !== api) return;
+    if (!host.isConnected) document.documentElement.appendChild(host);
+    if (!ctl.isConnected) document.documentElement.appendChild(ctl);
   }).observe(document.documentElement, { childList: true });
   return api.pos();
 }
 
 export function removeCursor() {
   window.__agentCursor?.remove();
+}
+
+// Question banner for browser_ask_user. Self-contained: it is also re-injected on every new
+// document while the question is open (e.g. the user goes through a login redirect).
+export function installAsk(opts) {
+  if (window.top !== window) return;
+  const show = () => {
+    if (window.__agentAsk?.id === opts.id && window.__agentAsk.host.isConnected) return;
+    window.__agentAsk?.host.remove();
+    const font = '-apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+    const host = document.createElement('agent-cursor-ask');
+    host.setAttribute('aria-hidden', 'true');
+    host.style.cssText = 'all: initial; position: fixed; top: 14px; left: 50%; transform: translateX(-50%); z-index: 2147483647; display: block;';
+    const root = host.attachShadow({ mode: 'closed' });
+    const style = document.createElement('style');
+    style.textContent = `
+      .card { font: 13px/1.45 ${font}; color: #202124; background: #fff; border-radius: 14px; padding: 14px 16px;
+              width: min(440px, calc(100vw - 40px)); box-sizing: border-box;
+              box-shadow: 0 8px 28px rgba(0,0,0,.28); border-top: 4px solid ${opts.color}; }
+      .who { font-weight: 700; font-size: 12px; color: ${opts.color}; margin-bottom: 4px; }
+      .msg { white-space: pre-wrap; margin-bottom: 10px; }
+      textarea { font: inherit; width: 100%; box-sizing: border-box; border: 1px solid #dadce0; border-radius: 8px;
+                 padding: 6px 8px; min-height: 44px; margin-bottom: 10px; }
+      .row { display: flex; gap: 8px; justify-content: flex-end; }
+      button { all: unset; cursor: pointer; font: 600 12px/1 ${font}; padding: 8px 12px; border-radius: 9px; }
+      .ok { background: #188038; color: #fff; }
+      .no { background: #f1f3f4; color: #3c4043; }
+    `;
+    const card = document.createElement('div'); card.className = 'card';
+    const who = document.createElement('div'); who.className = 'who'; who.textContent = `${opts.agent} needs you`;
+    const msg = document.createElement('div'); msg.className = 'msg'; msg.textContent = opts.message;
+    card.append(who, msg);
+    let ta = null;
+    if (opts.reply) {
+      ta = document.createElement('textarea');
+      ta.placeholder = 'Reply (optional)';
+      card.append(ta);
+    }
+    const row = document.createElement('div'); row.className = 'row';
+    const no = document.createElement('button'); no.className = 'no'; no.textContent = opts.noLabel || "Can't do it";
+    const ok = document.createElement('button'); ok.className = 'ok'; ok.textContent = opts.okLabel || 'Done ✓';
+    row.append(no, ok);
+    card.append(row);
+    root.append(style, card);
+    document.documentElement.appendChild(host);
+    const answer = (yes) => (e) => {
+      e.preventDefault(); e.stopPropagation();
+      try { window.__agentCursorUser(JSON.stringify({ type: 'answer', id: opts.id, ok: yes, text: ta ? ta.value : '' })); } catch {}
+      host.remove();
+    };
+    ok.addEventListener('click', answer(true), true);
+    no.addEventListener('click', answer(false), true);
+    window.__agentAsk = { id: opts.id, host };
+  };
+  if (document.documentElement) show();
+  else document.addEventListener('DOMContentLoaded', show, { once: true });
+}
+
+export function removeAsk() {
+  window.__agentAsk?.host.remove();
+  delete window.__agentAsk;
 }
 
 export function snapshotPage(opts) {
@@ -411,6 +519,19 @@ export function checkedState(opts) {
   return { checked: el.type === 'checkbox' || el.type === 'radio' ? el.checked : el.getAttribute('aria-checked') === 'true' };
 }
 
+// Resolves once the DOM has not changed for quietMs (or after timeout). Used after actions.
+export function waitDomQuiet(opts) {
+  const quietMs = opts.quietMs ?? 200, timeout = opts.timeout ?? 1500;
+  return new Promise((resolve) => {
+    let timer = null;
+    const done = (v) => { obs.disconnect(); clearTimeout(timer); clearTimeout(hard); resolve(v); };
+    const obs = new MutationObserver(() => { clearTimeout(timer); timer = setTimeout(() => done(true), quietMs); });
+    obs.observe(document.documentElement, { subtree: true, childList: true, attributes: true, characterData: true });
+    timer = setTimeout(() => done(true), quietMs);
+    const hard = setTimeout(() => done(false), timeout);
+  });
+}
+
 export function pageHasText(opts) {
   return (document.body?.innerText || '').includes(opts.text);
 }
@@ -431,6 +552,7 @@ export function installRecorder(cfg) {
 
   function buildToolbar() {
     host = document.createElement('agent-cursor-recorder');
+    host.setAttribute('aria-hidden', 'true');
     host.style.cssText = 'all: initial; position: fixed; right: 16px; bottom: 16px; z-index: 2147483647; display: block;';
     const root = host.attachShadow({ mode: 'closed' });
     const style = document.createElement('style');

@@ -1,16 +1,32 @@
 <!doctype html>
 <meta charset="utf-8">
 <style>
-  body { font: 13px -apple-system, BlinkMacSystemFont, sans-serif; width: 260px; margin: 12px; }
+  body { font: 13px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; width: 290px; margin: 12px; color: #202124; }
   h1 { font-size: 14px; margin: 0 0 8px; }
   .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; }
   .err { color: #b3261e; margin-top: 6px; word-break: break-word; }
-  ul { padding-left: 16px; margin: 6px 0; }
-  button { margin-top: 8px; }
+  .agents { margin: 10px 0; display: flex; flex-direction: column; gap: 6px; }
+  .agent { display: flex; align-items: center; gap: 6px; }
+  .agent .name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .muted { color: #5f6368; font-size: 12px; }
+  button { font: inherit; border: 0; border-radius: 7px; padding: 4px 9px; background: #e8eaed; cursor: pointer; }
+  button.resume { background: #188038; color: #fff; }
+  fieldset { border: 1px solid #dadce0; border-radius: 8px; margin: 10px 0 0; padding: 6px 10px; }
+  legend { font-size: 12px; color: #5f6368; }
+  label { display: block; margin: 3px 0; }
+  .row { display: flex; justify-content: space-between; align-items: center; margin-top: 10px; }
 </style>
 <h1>Agent Cursor</h1>
 <div id="status">…</div>
 <div id="error" class="err"></div>
-<ul id="sessions"></ul>
-<button id="reconnect">Reconnect</button>
+<div id="agents" class="agents"></div>
+<fieldset>
+  <legend>Where agents open their tabs</legend>
+  <label><input type="radio" name="wm" value="separate"> Separate agent window <span class="muted">(same logins)</span></label>
+  <label><input type="radio" name="wm" value="current"> My current window</label>
+</fieldset>
+<div class="row">
+  <span class="muted">Pause all: <span id="shortcut">Alt+Shift+P</span></span>
+  <button id="reconnect">Reconnect</button>
+</div>
 <script src="popup.js"></script>
