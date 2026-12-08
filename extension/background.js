@@ -35,6 +35,23 @@ const settings = { windowMode: 'separate' };
 chrome.storage.local.get('settings').then((r) => Object.assign(settings, r.settings || {})).catch(() => {});
 let agentWindowId = null;
 chrome.windows.onRemoved.addListener((id) => { if (id === agentWindowId) agentWindowId = null; });
+// The user's own window for 'current' mode. getLastFocused() alone is not enough: Chrome activates
+// the agent window whenever a page there opens a foreground tab (target=_blank).
+let userWindowId = null;
+chrome.windows.onFocusChanged.addListener((id) => {
+  if (id !== chrome.windows.WINDOW_ID_NONE && id !== agentWindowId) userWindowId = id;
+}, { windowTypes: ['normal'] });
+
+async function userWindow() {
+  if (userWindowId != null) {
+    const w = await chrome.windows.get(userWindowId).catch(() => null);
+    if (w) return w;
+  }
+  const last = await chrome.windows.getLastFocused({ windowTypes: ['normal'] }).catch(() => null);
+  if (last && last.id !== agentWindowId) return last;
+  const all = await chrome.windows.getAll({ windowTypes: ['normal'] }).catch(() => []);
+  return all.find((w) => w.id !== agentWindowId) ?? null;
+}
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -295,7 +312,7 @@ async function newAgentTab(s, url = 'about:blank') {
         tab = win.tabs[0];
       }
     } else {
-      const win = await chrome.windows.getLastFocused({ windowTypes: ['normal'] }).catch(() => null);
+      const win = await userWindow();
       windowId = win?.id ?? (await chrome.windows.create({ focused: false })).id;
     }
   }
